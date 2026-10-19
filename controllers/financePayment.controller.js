@@ -194,6 +194,9 @@ async function createReceipt(tx, {
 }) {
     const receiptPrefix = financeSettings?.receiptPrefix || 'REC-';
     const receiptNumber = generateReceiptNo(receiptPrefix);
+    // Real school name for the receipt header ('My School' is just the SchoolSettings column default).
+    const configuredName = schoolSettings?.schoolName && schoolSettings.schoolName !== 'My School' ? schoolSettings.schoolName : null;
+    const resolvedSchoolName = configuredName || (await tx.school.findUnique({ where: { id: schoolId }, select: { name: true } }))?.name || 'School';
     
     const receipt = await tx.financeReceipt.create({
         data: {
@@ -207,7 +210,7 @@ async function createReceipt(tx, {
             invoiceNumbers,
             walletBalanceAfter,
             metadata: {
-                schoolName: schoolSettings?.schoolName || 'School',
+                schoolName: resolvedSchoolName,
                 logoUrl: schoolSettings?.logoUrl,
                 currencySymbol: financeSettings?.currencySymbol || '₦'
             }
@@ -2624,7 +2627,7 @@ const getInvoicesForWalletAllocation = async (req, res) => {
             schoolId,
             studentId: { in: targetStudentIds },
             isDeleted: false,
-            status: { in: ['OPEN', 'SENT', 'PARTIALLY_PAID', 'OVERDUE', 'PUBLISHED'] },
+            status: { in: ['OPEN', 'SENT', 'PARTIALLY_PAID', 'OVERDUE'] },
             balanceDue: { gt: 0 }
         },
         include: {
@@ -3610,6 +3613,193 @@ const getBillingBroadsheet = async (req, res) => {
     });
 };
 
+// ─── FAMILY TOTAL PAYMENT ────────────────────────────────────────────────────
+// Allocates one combined payment across every outstanding invoice for a
+// parent's children, oldest invoice first — a single PaymentTransaction with
+// one PaymentAllocation row per invoice it touches, and one FinanceReceipt
+// listing every invoice number paid. Generalizes recordManualPayment's
+// single-invoice allocation math (above) from one invoice to N; per-invoice
+// child-by-child "Pay" buttons stay untouched elsewhere in the UI.
+const payFamilyTotal = async (req, res) => {
+    const { parentId } = req.params;
+    const { amount: appliedAmount, method, discountAmount: appliedDiscount = 0 } = req.body;
+    const { schoolId, activeBranchId } = req.user;
+
+    if (!appliedAmount || appliedAmount <= 0) throw new CustomError.BadRequestError('Amount must be greater than 0');
+    if (!['CASH', 'POS', 'BANK_TRANSFER'].includes(method)) {
+        throw new CustomError.BadRequestError('Invalid payment method');
+    }
+
+    const parent = await prisma.parentProfile.findUnique({
+        where: { id: parentId },
+        include: { students: { where: { isDeleted: false }, select: { id: true } } }
+    });
+    if (!parent || (parent.schoolId && parent.schoolId !== schoolId)) {
+        throw new CustomError.NotFoundError('Parent not found');
+    }
+    const studentIds = parent.students.map(s => s.id);
+    if (studentIds.length === 0) {
+        throw new CustomError.BadRequestError('This parent has no linked students');
+    }
+
+    const financeSettings = await prisma.financeSettings.findUnique({ where: { schoolId } });
+    const invoicePrefix = financeSettings?.invoicePrefix || 'INV-';
+    const reference = generateRef('MNL');
+
+    const generatedReceipt = await prisma.$transaction(async (tx) => {
+        const invoices = await tx.financeInvoice.findMany({
+            where: {
+                schoolId,
+                studentId: { in: studentIds },
+                isDeleted: false,
+                status: { in: ['OPEN', 'SENT', 'PARTIALLY_PAID', 'OVERDUE'] },
+                balanceDue: { gt: 0 }
+            },
+            orderBy: { createdAt: 'asc' }
+        });
+
+        if (invoices.length === 0) {
+            throw new CustomError.BadRequestError('No outstanding invoices for this family');
+        }
+
+        let remainingAmount = appliedAmount;
+        let remainingDiscount = appliedDiscount;
+        const paidInvoiceNumbers = [];
+        const allocations = [];
+
+        for (const invoice of invoices) {
+            if (remainingAmount <= 0 && remainingDiscount <= 0) break;
+
+            let amountToInvoice = 0;
+            let discountToInvoice = 0;
+
+            if (remainingAmount + remainingDiscount <= invoice.balanceDue) {
+                amountToInvoice = remainingAmount;
+                discountToInvoice = remainingDiscount;
+            } else if (remainingDiscount >= invoice.balanceDue) {
+                discountToInvoice = invoice.balanceDue;
+                amountToInvoice = 0;
+            } else {
+                discountToInvoice = remainingDiscount;
+                amountToInvoice = invoice.balanceDue - remainingDiscount;
+            }
+
+            if (amountToInvoice === 0 && discountToInvoice === 0) continue;
+
+            if (invoice.amountPaid === 0) {
+                await deductInventoryForInvoice(tx, {
+                    schoolId, invoiceId: invoice.id, invoiceNumber: invoice.invoiceNumber, performedBy: req.user.name
+                });
+            }
+
+            const newPaid = invoice.amountPaid + amountToInvoice;
+            const newDiscountTotal = invoice.discountTotal + discountToInvoice;
+            const newBalance = invoice.balanceDue - (amountToInvoice + discountToInvoice);
+
+            await tx.financeInvoice.update({
+                where: { id: invoice.id },
+                data: {
+                    amountPaid: newPaid,
+                    discountTotal: newDiscountTotal,
+                    balanceDue: newBalance,
+                    status: newBalance <= 0 ? 'PAID' : 'PARTIALLY_PAID'
+                }
+            });
+
+            if (amountToInvoice > 0) {
+                allocations.push({ invoiceId: invoice.id, allocatedAmount: amountToInvoice });
+            }
+            paidInvoiceNumbers.push(invoice.invoiceNumber);
+
+            remainingAmount -= amountToInvoice;
+            remainingDiscount -= discountToInvoice;
+        }
+
+        // Discount left over once every invoice is fully covered has nowhere left
+        // to apply — fold it into the cash credit below, same as a single-invoice
+        // overpayment absorbing excess discount in recordManualPayment.
+        if (remainingDiscount > 0) {
+            remainingAmount += remainingDiscount;
+            remainingDiscount = 0;
+        }
+
+        // Primary student for the transaction/receipt record — the family's
+        // first outstanding invoice. Each PaymentAllocation row above already
+        // attributes its own invoice to its own student regardless of this choice.
+        const primaryStudentId = invoices[0].studentId;
+
+        const txRecord = await tx.paymentTransaction.create({
+            data: {
+                schoolId,
+                branchId: activeBranchId,
+                studentId: primaryStudentId,
+                reference,
+                amount: appliedAmount,
+                method,
+                status: 'SUCCESSFUL',
+                paidAt: new Date(),
+                initiatedBy: req.user.userId,
+                note: `Family payment — ${studentIds.length} ${studentIds.length === 1 ? 'child' : 'children'}`
+            }
+        });
+
+        for (const alloc of allocations) {
+            await tx.paymentAllocation.create({
+                data: { schoolId, paymentTransactionId: txRecord.id, invoiceId: alloc.invoiceId, allocatedAmount: alloc.allocatedAmount }
+            });
+        }
+
+        // Anything left after every outstanding invoice is fully paid becomes a
+        // credit note against the primary student, same pattern recordManualPayment
+        // uses for a single-invoice overpayment.
+        let creditInvoiceNumber = null;
+        if (remainingAmount > 0) {
+            creditInvoiceNumber = `${invoicePrefix}${Date.now()}-${Math.floor(Math.random()*1000)}`;
+            const creditInvoice = await tx.financeInvoice.create({
+                data: {
+                    schoolId, branchId: activeBranchId || null,
+                    studentId: primaryStudentId,
+                    term: invoices[0].term, academicYear: invoices[0].academicYear,
+                    invoiceNumber: creditInvoiceNumber,
+                    subTotal: remainingAmount, discountTotal: 0, totalAmount: remainingAmount,
+                    amountPaid: remainingAmount, balanceDue: 0, status: 'PAID',
+                    dueDate: new Date(),
+                    items: {
+                        create: [{ type: 'FEE', label: 'Additional Payment (Credit)', quantity: 1, unitPrice: remainingAmount, amount: remainingAmount }]
+                    }
+                }
+            });
+            await tx.paymentAllocation.create({
+                data: { schoolId, paymentTransactionId: txRecord.id, invoiceId: creditInvoice.id, allocatedAmount: remainingAmount }
+            });
+            paidInvoiceNumbers.push(creditInvoiceNumber);
+        }
+
+        const [financeSettingsData, schoolSettingsData] = await Promise.all([
+            tx.financeSettings.findUnique({ where: { schoolId } }),
+            tx.schoolSettings.findFirst({ where: { schoolId } })
+        ]);
+
+        return await createReceipt(tx, {
+            schoolId,
+            branchId: activeBranchId,
+            studentId: primaryStudentId,
+            paymentTransactionId: txRecord.id,
+            amountPaid: appliedAmount,
+            method,
+            invoiceNumbers: paidInvoiceNumbers,
+            walletBalanceAfter: 0,
+            financeSettings: financeSettingsData,
+            schoolSettings: schoolSettingsData
+        });
+    }, { timeout: 20000, maxWait: 10000 });
+
+    res.status(StatusCodes.OK).json({
+        msg: `Family payment of ₦${appliedAmount.toLocaleString()} recorded successfully`,
+        receipt: generatedReceipt
+    });
+};
+
 module.exports = {
     getPaymentSettings,
     updatePaymentSettings,
@@ -3639,6 +3829,7 @@ module.exports = {
     getInvoicesForWalletAllocation,
     getActivePaymentMethods,
     recordManualPayment,
+    payFamilyTotal,
     // Phase 3
     getClassBillingSummary,
     getClassStudents,

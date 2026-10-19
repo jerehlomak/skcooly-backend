@@ -39,6 +39,9 @@ async function main() {
             const target = byKey.get(newKey);
             const ref = byKey.get(refKey);
             if (!target || !ref || enabledById.has(target.id)) continue;
+            // No row for the sibling = the school's setting is unknown, so create nothing
+            // (writing enabled:false here would silently hide the item from that school).
+            if (!enabledById.has(ref.id)) continue;
             data.push({ schoolId: school.id, permissionId: target.id, enabled: enabledById.get(ref.id) === true });
         }
         toCreate += data.length;

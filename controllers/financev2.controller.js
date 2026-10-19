@@ -191,10 +191,11 @@ const getFinanceSettings = async (req, res) => {
     }
 
     // Fetch school settings and academic sessions/terms for context
-    const [schoolSettings, sessions, terms] = await Promise.all([
+    const [schoolSettings, sessions, terms, schoolRec] = await Promise.all([
         prisma.schoolSettings.findFirst({ where: { schoolId } }),
         prisma.academicSession.findMany({ where: { schoolId }, orderBy: { createdAt: 'desc' } }),
-        prisma.academicTerm.findMany({ where: { schoolId }, orderBy: { createdAt: 'asc' } })
+        prisma.academicTerm.findMany({ where: { schoolId }, orderBy: { createdAt: 'asc' } }),
+        prisma.school.findUnique({ where: { id: schoolId }, select: { name: true } })
     ]);
 
     // Ensure financeModuleToggles has structured defaults if empty or partial
@@ -206,7 +207,8 @@ const getFinanceSettings = async (req, res) => {
         ...settings,
         currentTerm: schoolSettings?.currentTerm || 'First Term',
         currentYear: schoolSettings?.currentYear || '',
-        schoolName: schoolSettings?.schoolName || '',
+        // 'My School' is the SchoolSettings column default, not a real name — fall back to the school's own name.
+        schoolName: (schoolSettings?.schoolName && schoolSettings.schoolName !== 'My School' ? schoolSettings.schoolName : schoolRec?.name) || '',
         logoUrl: schoolSettings?.logoUrl || '',
         sessions: sessions || [],
         terms: terms || [],

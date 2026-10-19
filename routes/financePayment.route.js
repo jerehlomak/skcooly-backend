@@ -32,6 +32,7 @@ const {
     getInvoicesForWalletAllocation,
     getActivePaymentMethods,
     recordManualPayment,
+    payFamilyTotal,
     // Phase 3
     getClassBillingSummary,
     getClassStudents,
@@ -151,6 +152,7 @@ router.get('/broadsheet',                               authorizePermissions(...
 // ─── Phase 4: Family Billing ──────────────────────────────────────────────────
 router.get('/billing/families',                         authorizePermissions(...ADMIN_ROLES, 'TEACHER', 'BRANCH_STAFF'),getFamilyBillingSummary);
 router.get('/billing/families/:parentId',               authorizePermissions(...ADMIN_ROLES, 'TEACHER', 'BRANCH_STAFF'),getFamilyBillingProfile);
+router.post('/billing/families/:parentId/pay',          authorizePermissions(...ADMIN_ROLES, 'TEACHER', 'BRANCH_STAFF'), requirePayInvoice, payFamilyTotal);
 router.post('/billing/families/:parentId/invoice',      authorizePermissions(...ADMIN_ROLES, 'TEACHER', 'BRANCH_STAFF'),generateFamilyInvoice);
 router.post('/billing/families/:parentId/send',         authorizePermissions(...ADMIN_ROLES, 'TEACHER', 'BRANCH_STAFF'),sendFamilyInvoice);
 
