@@ -284,7 +284,7 @@ const getStudentReportCard = async (req, res) => {
     if (historicalClassId && historicalClassId !== student.classId) {
         const histClass = await prisma.class.findUnique({
             where: { id: historicalClassId },
-            select: { name: true, level: true, id: true }
+            select: { name: true, level: true, id: true, nextTermFee: true }
         });
         if (histClass) {
             student.classArm = histClass;
@@ -657,7 +657,8 @@ const getStudentReportCard = async (req, res) => {
             dateOfBirth: student.dateOfBirth,
             term,
             academicYear,
-            photoUrl: student.profilePicture || null
+            photoUrl: student.profilePicture || null,
+            termEndDate: termRecord?.endDate || null
         },
         results: enrichedResults,
         summary: {
