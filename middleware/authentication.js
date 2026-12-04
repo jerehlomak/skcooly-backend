@@ -1,10 +1,11 @@
 const CustomError = require('../errors')
-const { isTokenValid } = require('../utils')
+const { isTokenValid, renewCookieIfNeeded } = require('../utils')
 const prisma = require('../db/prisma')
 const { resolveUserAccess } = require('../services/permissions.service')
 
 const authenticateUser = async (req, res, next) => {
     let token = req.signedCookies?.token;
+    const tokenFromCookie = !!token;
 
     if (!token && req.headers.authorization && req.headers.authorization.startsWith('Bearer ')) {
         token = req.headers.authorization.split(' ')[1];
@@ -32,6 +33,12 @@ const authenticateUser = async (req, res, next) => {
                 })
                 throw new CustomError.UnauthenticatedError('Your school account has been suspended. Please contact platform support.')
             }
+        }
+
+        // Sliding session: keep active users logged in by renewing the cookie
+        // once it is past half its lifetime (cookie-based sessions only).
+        if (tokenFromCookie && payload.printVerified !== true) {
+            renewCookieIfNeeded(res, payload)
         }
 
         let activeBranchId = payload.branchId || null;

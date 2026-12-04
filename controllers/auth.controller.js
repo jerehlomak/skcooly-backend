@@ -37,7 +37,7 @@ const register = async (req, res) => {
 }
 
 const login = async (req, res) => {
-    let { loginId, password, role, schoolCode } = req.body
+    let { loginId, password, role, schoolCode, rememberMe } = req.body
     
     if (loginId) loginId = loginId.trim()
 
@@ -140,7 +140,7 @@ const login = async (req, res) => {
     }
 
     const tokenUser = createTokenUser(user)
-    attachCookiesToResponse({ res, user: tokenUser })
+    attachCookiesToResponse({ res, user: tokenUser, rememberMe: rememberMe === true })
 
     if (user.role === 'TEACHER' && user.teacherProfile) {
         const formClasses = await prisma.class.findMany({

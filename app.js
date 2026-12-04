@@ -77,10 +77,16 @@ const notFoundMiddleware = require('./middleware/not-found')
 const errorHnadlerMiddleware = require('./middleware/error-handler')
 
 app.set('trust proxy', 1)
+// Global limiter. Schools share one public IP (school wifi / carrier NAT), so this is
+// per-IP across *every* user in a school — keep it generous. Returns JSON so the
+// client can show a proper message instead of a generic "check your credentials".
 app.use(
     rateLimiter({
         windowMs: 15 * 60 * 1000,
-        max: 500, // increased for development
+        max: 5000,
+        message: { msg: 'Too many requests from your network. Please wait a few minutes and try again.', rateLimited: true },
+        // Payment-provider webhooks and the session check must never be throttled out
+        skip: (req) => req.originalUrl.startsWith('/api/v1/finance-v2/webhook') || req.originalUrl.startsWith('/api/v1/webhooks'),
     })
 )
 app.use(helmet())
@@ -107,6 +113,20 @@ app.post(
 app.use(express.json({ limit: '20mb' }))
 app.use(express.urlencoded({ limit: '20mb', extended: true }))
 app.use(cookieParser(process.env.JWT_SECRET))
+
+// Brute-force protection for login only (mounted after body parsing so it can read the
+// body): counts FAILED attempts per IP + school + account id, so a school full of users
+// signing in correctly on one shared IP never blocks each other.
+app.use(
+    '/api/v1/auth/login',
+    rateLimiter({
+        windowMs: 15 * 60 * 1000,
+        max: 20,
+        skipSuccessfulRequests: true,
+        keyGenerator: (req) => `${req.ip}|${String(req.body?.schoolCode || '').toUpperCase()}|${String(req.body?.loginId || '').toLowerCase()}`,
+        message: { msg: 'Too many failed login attempts. Please wait 15 minutes and try again.', rateLimited: true },
+    })
+)
 
 app.use(express.static('./public'))
 
