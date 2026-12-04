@@ -241,7 +241,7 @@ const getStudentReportCard = async (req, res) => {
         include: {
             user: { select: { name: true } },
             parent: { select: { fatherName: true, motherName: true } },
-            classArm: { select: { name: true, level: true, id: true } }
+            classArm: { select: { name: true, level: true, id: true, nextTermFee: true } }
         }
     });
 
@@ -646,6 +646,18 @@ const getStudentReportCard = async (req, res) => {
         where: { studentProfileId, term, academicYear, schoolId: req.user.schoolId }
     });
 
+    // Next term begins = start date of the chronologically next term that has one (may be in the next session).
+    let nextTermStartDate = null;
+    const thisTermRef = termRecord?.startDate || termRecord?.endDate;
+    if (termRecord && thisTermRef) {
+        const nextTerm = await prisma.academicTerm.findFirst({
+            where: { schoolId: req.user.schoolId, id: { not: termRecord.id }, startDate: { gt: thisTermRef } },
+            orderBy: { startDate: 'asc' },
+            select: { startDate: true }
+        });
+        nextTermStartDate = nextTerm?.startDate || null;
+    }
+
     res.status(StatusCodes.OK).json({
         student: {
             id: student.id,
@@ -658,7 +670,8 @@ const getStudentReportCard = async (req, res) => {
             term,
             academicYear,
             photoUrl: student.profilePicture || null,
-            termEndDate: termRecord?.endDate || null
+            termEndDate: termRecord?.endDate || null,
+            nextTermStartDate
         },
         results: enrichedResults,
         summary: {
@@ -705,7 +718,9 @@ const getStudentReportCard = async (req, res) => {
                 traitConfiguration: traitConfiguration,
                 resultConfig: resultConfig,
                 resultClassPosition: sectionDisplay?.showClassPosition ?? true,
-                resultSubjectPosition: sectionDisplay?.showSubjectPosition ?? true
+                resultSubjectPosition: sectionDisplay?.showSubjectPosition ?? true,
+                // Display Toggle "Next Term Fees" is the single switch (default on)
+                resultShowNextTermFees: sectionDisplay?.showNextTermFees ?? true
             };
         })() : null,
         gradingScale: { grades, passMark }
