@@ -4,14 +4,23 @@ const DAY_MS = 1000 * 60 * 60 * 24
 const REMEMBER_ME_MS = 30 * DAY_MS
 
 // Parse JWT_LIFETIME values like "1d", "12h", "30m", "3600" into milliseconds
+// Same unit rules as jsonwebtoken/ms: a bare number is milliseconds, "2 days", "12h", "1w" etc.
 const parseLifetimeMs = (value, fallback = DAY_MS) => {
     if (!value) return fallback
-    const m = String(value).trim().match(/^(\d+)\s*(ms|s|m|h|d)?$/i)
-    if (!m) return fallback
-    const n = parseInt(m[1], 10)
-    const unit = (m[2] || 's').toLowerCase()
-    const mult = { ms: 1, s: 1000, m: 60000, h: 3600000, d: DAY_MS }[unit]
-    return n * mult
+    const m = String(value).trim().match(/^(\d+(?:\.\d+)?)\s*(milliseconds?|msecs?|ms|seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|w)?$/i)
+    if (!m) {
+        console.warn(`[auth] Unrecognised JWT_LIFETIME "${value}" — falling back to 1 day`)
+        return fallback
+    }
+    const n = parseFloat(m[1])
+    const u = (m[2] || 'ms').toLowerCase()
+    let mult = 1
+    if (u.startsWith('w')) mult = 7 * DAY_MS
+    else if (u.startsWith('d')) mult = DAY_MS
+    else if (u.startsWith('h')) mult = 3600000
+    else if (u === 'm' || u.startsWith('min')) mult = 60000
+    else if (u === 's' || u.startsWith('sec')) mult = 1000
+    return Math.round(n * mult)
 }
 
 const DEFAULT_SESSION_MS = parseLifetimeMs(process.env.JWT_LIFETIME, DAY_MS)
