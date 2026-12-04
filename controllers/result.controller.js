@@ -204,6 +204,21 @@ const verifyAndConsumePin = async (req, res, studentProfileId, term, academicYea
 };
 
 // ─── GET FULL REPORT CARD FOR A STUDENT ──────────────────────────────────────
+// During a batch print (getBatchReportCards) every student shares the same school settings, class,
+// grading scale, trait setup and term dates. `req.batchMemo` is a per-batch Map; when present, each
+// of those lookups runs once and the other students reuse the result. Outside a batch it just runs fn.
+// Only use it for read-only lookups that don't depend on the individual student.
+const batchMemo = (req, key, fn) => {
+    const memo = req.batchMemo;
+    if (!memo) return fn();
+    if (!memo.has(key)) {
+        const pending = Promise.resolve().then(fn);
+        memo.set(key, pending);
+        pending.catch(() => memo.delete(key));
+    }
+    return memo.get(key);
+};
+
 const getStudentReportCard = async (req, res) => {
     let { studentProfileId, term, academicYear, classId } = req.query;
 
@@ -256,9 +271,9 @@ const getStudentReportCard = async (req, res) => {
     });
     if (resRecord) historicalClassId = resRecord.classId;
 
-    const termRecord = await prisma.academicTerm.findFirst({
+    const termRecord = await batchMemo(req, `term|${term}|${academicYear}`, () => prisma.academicTerm.findFirst({
         where: { schoolId: req.user.schoolId, name: term, session: { name: academicYear } }
-    });
+    }));
     if (!historicalClassId && termRecord) {
         const histEnroll = await prisma.studentTermEnrollment.findFirst({
             where: { schoolId: req.user.schoolId, studentProfileId, academicTermId: termRecord.id },
@@ -268,24 +283,24 @@ const getStudentReportCard = async (req, res) => {
     }
 
     if (!historicalClassId) {
-        const currentSession = await prisma.academicSession.findFirst({
+        const currentSession = await batchMemo(req, 'currentSession', () => prisma.academicSession.findFirst({
             where: { schoolId: req.user.schoolId, isCurrent: true, isDeleted: false }
-        });
-        const currentTerm = await prisma.academicTerm.findFirst({
+        }));
+        const currentTerm = await batchMemo(req, 'currentTerm', () => prisma.academicTerm.findFirst({
             where: { schoolId: req.user.schoolId, sessionId: currentSession?.id, isActive: true }
-        });
+        }));
         const isCurrentTermRequested = (currentSession?.name === academicYear && currentTerm?.name === term);
-        
+
         if (isCurrentTermRequested) {
             historicalClassId = student.classId;
         }
     }
 
     if (historicalClassId && historicalClassId !== student.classId) {
-        const histClass = await prisma.class.findUnique({
+        const histClass = await batchMemo(req, `histClass|${historicalClassId}`, () => prisma.class.findUnique({
             where: { id: historicalClassId },
             select: { name: true, level: true, id: true, nextTermFee: true }
-        });
+        }));
         if (histClass) {
             student.classArm = histClass;
             student.classId = histClass.id;
@@ -294,9 +309,9 @@ const getStudentReportCard = async (req, res) => {
 
     const effectiveClassId = classId || student.classId;
 
-    const schoolSettingsRecord = await prisma.schoolSettings.findFirst({
+    const schoolSettingsRecord = await batchMemo(req, 'schoolSettings', () => prisma.schoolSettings.findFirst({
         where: { schoolId: req.user.schoolId }
-    });
+    }));
 
     const isPinValid = await verifyAndConsumePin(req, res, studentProfileId, term, academicYear, schoolSettingsRecord);
     if (!isPinValid) return; // Response is handled in the helper
@@ -320,7 +335,7 @@ const getStudentReportCard = async (req, res) => {
     let templateConfig = null;
     let sectionName = null;
     if (student.classArm && student.classArm.level) sectionName = student.classArm.level;
-    const clsWithSection = await prisma.class.findUnique({ where: { id: effectiveClassId } });
+    const clsWithSection = await batchMemo(req, `clsWithSection|${effectiveClassId}`, () => prisma.class.findUnique({ where: { id: effectiveClassId } }));
     if (clsWithSection && clsWithSection.level) sectionName = clsWithSection.level;
 
     const requestedType = req.query.resultType || '';
@@ -334,11 +349,14 @@ const getStudentReportCard = async (req, res) => {
         dbTemplateType = 'COMMENT_BASED';
     }
 
-    let template = null;
-    if (sectionName) template = await prisma.resultTemplate.findFirst({ where: { schoolId: req.user.schoolId, assignedSectionId: sectionName, resultType: dbTemplateType }, orderBy: [{ isActive: 'desc' }, { createdAt: 'desc' }] });
-    // The school's chosen default template applies to every class that has no section-specific template
-    if (!template) template = await prisma.resultTemplate.findFirst({ where: { schoolId: req.user.schoolId, isDefault: true, resultType: dbTemplateType }, orderBy: [{ createdAt: 'desc' }] });
-    if (!template) template = await prisma.resultTemplate.findFirst({ where: { schoolId: req.user.schoolId, assignedSectionId: null, resultType: dbTemplateType }, orderBy: [{ isActive: 'desc' }, { createdAt: 'desc' }] });
+    const template = await batchMemo(req, `template|${sectionName}|${dbTemplateType}`, async () => {
+        let t = null;
+        if (sectionName) t = await prisma.resultTemplate.findFirst({ where: { schoolId: req.user.schoolId, assignedSectionId: sectionName, resultType: dbTemplateType }, orderBy: [{ isActive: 'desc' }, { createdAt: 'desc' }] });
+        // The school's chosen default template applies to every class that has no section-specific template
+        if (!t) t = await prisma.resultTemplate.findFirst({ where: { schoolId: req.user.schoolId, isDefault: true, resultType: dbTemplateType }, orderBy: [{ createdAt: 'desc' }] });
+        if (!t) t = await prisma.resultTemplate.findFirst({ where: { schoolId: req.user.schoolId, assignedSectionId: null, resultType: dbTemplateType }, orderBy: [{ isActive: 'desc' }, { createdAt: 'desc' }] });
+        return t;
+    });
     if (template) templateConfig = template.config;
 
 
@@ -354,31 +372,33 @@ const getStudentReportCard = async (req, res) => {
     const { resultType: scaleResultType, assessmentType: scaleAssessmentType } = getGradingScaleType(req.query.resultType);
     
     if (studentCategory) {
-        const classLevelRec = await prisma.classLevel.findFirst({
+        const classLevelRec = await batchMemo(req, `classLevel|${studentCategory}`, () => prisma.classLevel.findFirst({
             where: { schoolId: req.user.schoolId, name: studentCategory }
-        });
+        }));
         if (classLevelRec && classLevelRec.category) {
             studentCategory = classLevelRec.category;
         }
     }
 
-    let gradingScaleRecord = null;
-    
-    if (studentCategory) {
-        gradingScaleRecord = await prisma.gradingScale.findFirst({
-            where: { schoolId: req.user.schoolId, category: studentCategory, resultType: scaleResultType, assessmentType: scaleAssessmentType }
-        });
-    }
-    if (!gradingScaleRecord) {
-        gradingScaleRecord = await prisma.gradingScale.findFirst({
-            where: { schoolId: req.user.schoolId, category: 'ALL', resultType: scaleResultType, assessmentType: scaleAssessmentType }
-        });
-    }
-    if (!gradingScaleRecord) {
-        gradingScaleRecord = await prisma.gradingScale.findFirst({
-            where: { schoolId: req.user.schoolId, resultType: scaleResultType, assessmentType: scaleAssessmentType }
-        });
-    }
+    const gradingScaleRecord = await batchMemo(req, `gradingScale|${studentCategory}|${scaleResultType}|${scaleAssessmentType}`, async () => {
+        let rec = null;
+        if (studentCategory) {
+            rec = await prisma.gradingScale.findFirst({
+                where: { schoolId: req.user.schoolId, category: studentCategory, resultType: scaleResultType, assessmentType: scaleAssessmentType }
+            });
+        }
+        if (!rec) {
+            rec = await prisma.gradingScale.findFirst({
+                where: { schoolId: req.user.schoolId, category: 'ALL', resultType: scaleResultType, assessmentType: scaleAssessmentType }
+            });
+        }
+        if (!rec) {
+            rec = await prisma.gradingScale.findFirst({
+                where: { schoolId: req.user.schoolId, resultType: scaleResultType, assessmentType: scaleAssessmentType }
+            });
+        }
+        return rec;
+    });
     const grades = gradingScaleRecord?.grades ?? [];
     const passMark = gradingScaleRecord?.passMark ?? 40;
 
@@ -416,14 +436,17 @@ const getStudentReportCard = async (req, res) => {
     const average = totalSubjects > 0 ? (totalScore / totalSubjects).toFixed(1) : '0';
 
     // Fetch trait configuration (Override Logic)
-    let traitConfiguration = await prisma.traitConfiguration.findMany({
-        where: { schoolId: req.user.schoolId, category: studentCategory || 'ALL' }
-    });
-    if (traitConfiguration.length === 0 && studentCategory && studentCategory !== 'ALL') {
-        traitConfiguration = await prisma.traitConfiguration.findMany({
-            where: { schoolId: req.user.schoolId, category: 'ALL' }
+    const traitConfiguration = await batchMemo(req, `traitConfig|${studentCategory || 'ALL'}`, async () => {
+        let cfgs = await prisma.traitConfiguration.findMany({
+            where: { schoolId: req.user.schoolId, category: studentCategory || 'ALL' }
         });
-    }
+        if (cfgs.length === 0 && studentCategory && studentCategory !== 'ALL') {
+            cfgs = await prisma.traitConfiguration.findMany({
+                where: { schoolId: req.user.schoolId, category: 'ALL' }
+            });
+        }
+        return cfgs;
+    });
 
     // 7. Class context for position/average
     let classAverage = null;
@@ -432,9 +455,23 @@ const getStudentReportCard = async (req, res) => {
     let studentsInClass = null;
     let overallPosition = null;
     if (effectiveClassId) {
-        const allClassResults = await prisma.studentResult.findMany({
-        where: { isDeleted: false,  classId: effectiveClassId, term, academicYear, schoolId: req.user.schoolId }
+        // Batch printing runs this function once per student; the class's results are identical for
+        // all of them, so getBatchReportCards passes a shared cache and the query runs once per class.
+        const fetchClassResults = () => prisma.studentResult.findMany({
+            where: { isDeleted: false,  classId: effectiveClassId, term, academicYear, schoolId: req.user.schoolId }
         });
+        let allClassResults;
+        if (req.classResultsCache) {
+            const cacheKey = `${effectiveClassId}|${term}|${academicYear}`;
+            if (!req.classResultsCache.has(cacheKey)) {
+                const pending = fetchClassResults();
+                req.classResultsCache.set(cacheKey, pending);
+                pending.catch(() => req.classResultsCache.delete(cacheKey));
+            }
+            allClassResults = await req.classResultsCache.get(cacheKey);
+        } else {
+            allClassResults = await fetchClassResults();
+        }
 
         // Group by student to compute average per student
         const studentTotals = {};
@@ -588,9 +625,9 @@ const getStudentReportCard = async (req, res) => {
     }
 
     // 10. School info
-    const schoolInfo = await prisma.school.findUnique({
+    const schoolInfo = await batchMemo(req, 'schoolInfo', () => prisma.school.findUnique({
         where: { id: req.user.schoolId }
-    });
+    }));
 
     // 11. Cumulative / Annual logic
     let annualResults = [];
@@ -650,11 +687,11 @@ const getStudentReportCard = async (req, res) => {
     let nextTermStartDate = null;
     const thisTermRef = termRecord?.startDate || termRecord?.endDate;
     if (termRecord && thisTermRef) {
-        const nextTerm = await prisma.academicTerm.findFirst({
+        const nextTerm = await batchMemo(req, `nextTerm|${termRecord.id}`, () => prisma.academicTerm.findFirst({
             where: { schoolId: req.user.schoolId, id: { not: termRecord.id }, startDate: { gt: thisTermRef } },
             orderBy: { startDate: 'asc' },
             select: { startDate: true }
-        });
+        }));
         nextTermStartDate = nextTerm?.startDate || null;
     }
 
@@ -1990,11 +2027,31 @@ const getBatchReportCards = async (req, res) => {
     // by manually constructing mock req/res objects, or factoring out the core logic.
     // Factoring out is safer. Let's just do Promise.all over the internal logic.
     
+    // Shared across the whole batch (see allClassResults in getStudentReportCard).
+    const classResultsCache = new Map();
+    // Load a few students at a time instead of all at once: hundreds of simultaneous queries
+    // just queue on the database connection pool and make the whole batch slower.
+    const CONCURRENCY = 5;
+    const mapWithLimit = async (items, limit, fn) => {
+        const out = new Array(items.length);
+        let next = 0;
+        const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+            while (next < items.length) {
+                const i = next++;
+                out[i] = await fn(items[i]);
+            }
+        });
+        await Promise.all(workers);
+        return out;
+    };
+
     try {
-        const results = await Promise.all(ids.map(async (id) => {
+        const results = await mapWithLimit(ids, CONCURRENCY, async (id) => {
             // Build mock req and res
             const mockReq = {
                 user: req.user,
+                classResultsCache,
+                batchMemo: classResultsCache,
                 query: { studentProfileId: id, term, academicYear, classId, resultType, isCumulative }
             };
             
@@ -2020,7 +2077,7 @@ const getBatchReportCards = async (req, res) => {
                 console.error(`Error fetching report card for ${id}:`, err);
                 return null;
             }
-        }));
+        });
 
         res.status(StatusCodes.OK).json({ data: results.filter(Boolean) });
     } catch (error) {
