@@ -6,7 +6,7 @@ const { logTenantAction } = require('../services/audit-log.service')
 
 // ─── CREATE CLASS ─────────────────────────────────────────────────────────────
 const addClass = async (req, res) => {
-    const { name, sectionId, arms, sessionId, order } = req.body
+    const { name, sectionId, arms, sessionId, order, nextTermFee } = req.body
     if (!name || !sectionId) throw new CustomError.BadRequestError('Class base name and section are required')
 
     const school = await prisma.school.findUnique({
@@ -37,6 +37,7 @@ const addClass = async (req, res) => {
             sectionId: sectionId,
             order: order !== undefined ? order + index : 0,
             sessionId: sessionId || null,
+            nextTermFee: nextTermFee || null,
             status: 'Active',
             schoolId: req.user.schoolId
         }))
@@ -55,6 +56,7 @@ const addClass = async (req, res) => {
             sectionId: sectionId,
             order: order !== undefined ? order : 0,
             sessionId: sessionId || null,
+            nextTermFee: nextTermFee || null,
             status: 'Active',
             schoolId: req.user.schoolId
         }
